@@ -9,6 +9,7 @@ import {
   S3Client,
 } from "@aws-sdk/client-s3";
 import type { ItemRatings } from "../ratings/types.js";
+import { retainFreshnessMetadata } from "./freshness.js";
 
 const MOVIES_BLOB_KEY = "douban-movies.json";
 const TV_BLOB_KEY = "douban-tv.json";
@@ -149,17 +150,18 @@ async function loadBlobContent(pathname: string): Promise<BlobData | null> {
   }
 }
 
-/**
- * Save movies to R2
- */
-/**
- * 🔑 增量合并：豆瓣/TMDB 接口每次只返回有限条数（20 条左右），
- *    直接覆盖会把历史累积的数据冲掉。这里读旧数据 → 合并 → 去重 → 保留近 3 年。
- */
+const FRESHNESS_FILES = new Set([
+  "tmdb-popular-tv.json",
+  "tmdb-popular-movies.json",
+  "bangumi-airing.json",
+]);
+
+/** Merge incremental results rather than replacing the published list. */
 async function mergeWithExisting(
   key: string,
   incoming: ContentItem[],
   keepAll = false,
+  appendOnly = false,
 ): Promise<ContentItem[]> {
   const map = new Map<string, ContentItem>();
   const keyOf = (x: ContentItem) => String(x.tmdbId || x.title || "");
@@ -169,14 +171,19 @@ async function mergeWithExisting(
       new GetObjectCommand({ Bucket: R2_BUCKET_NAME, Key: key })
     );
     const body = await existing.Body?.transformToString();
+    const requireValidExisting = appendOnly || FRESHNESS_FILES.has(key);
+    if (requireValidExisting && !body) throw new Error(`缺少旧榜单：${key}`);
     if (body) {
       const old = JSON.parse(body) as BlobData;
+      if (requireValidExisting && !Array.isArray(old?.data)) throw new Error(`旧榜单格式无效：${key}`);
       for (const item of Array.isArray(old.data) ? old.data : []) {
         map.set(keyOf(item), item);
       }
     }
   } catch (e: any) {
+    if (appendOnly) throw e;
     if (e?.$metadata?.httpStatusCode !== 404 && e?.name !== "NoSuchKey") {
+      if (FRESHNESS_FILES.has(key)) throw e;
       console.warn(`读取旧数据失败(${key})，按新增处理:`, e?.message);
     }
   }
@@ -192,9 +199,11 @@ async function mergeWithExisting(
   const previousKeys = new Set(map.keys());
   for (const item of incoming) {
     const k = keyOf(item);
+    if (appendOnly && map.has(k)) continue;
     const old = map.get(k) as Record<string, unknown> | undefined;
     const cur = item as Record<string, unknown>;
     if (old) {
+      if (FRESHNESS_FILES.has(key)) retainFreshnessMetadata(map.get(k)!, item);
       if (old.pinned !== undefined) cur.pinned = old.pinned;
       for (const [imgKey, srcKey] of Object.entries(IMG_SRC)) {
         if (old[srcKey] === "manual" && old[imgKey] !== undefined) {
@@ -806,10 +815,11 @@ export async function saveRawFile(
   items: ContentItem[],
   platform = "tmdb",
   type = "tv_series",
+  appendOnly = false,
 ): Promise<void> {
   if (!R2_BUCKET_NAME) throw new Error("R2_BUCKET_NAME is not configured");
   // 🔓 discover 类分类：新抓的全都要，不做年份过滤
-  const merged = await mergeWithExisting(fileName, items, true);
+  const merged = await mergeWithExisting(fileName, items, true, appendOnly);
   const data: BlobData = {
     platform,
     type,

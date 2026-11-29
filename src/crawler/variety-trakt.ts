@@ -6,7 +6,7 @@
 import { tmdb } from "../tmdb/client.js";
 import { buildContentItem, deduplicateByTmdbId } from "./crawlers.js";
 import { loadRawFile, saveRawFile } from "./service.js";
-import type { TmdbSearchResult } from "./tmdb-enrich.js";
+import { searchBangumiAnimation, type TmdbSearchResult } from "./tmdb-enrich.js";
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -78,7 +78,9 @@ async function buildAndSave(
 		if (!title) continue;
 		try {
 			const c = await buildContentItem(title, item, mediaType);
-			if (c) results.push(c);
+			if (c && (fileName !== "bangumi-airing.json" || !("__detailMissing" in c))) {
+				results.push(c);
+			}
 		} catch {
 			/* 单条失败忽略 */
 		}
@@ -211,6 +213,7 @@ export async function crawlBangumiAiring(): Promise<void> {
 		const res = await fetch("https://bangumi.tv/anime/browser/?sort=trends", {
 			headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36" },
 		});
+		if (!res.ok) throw new Error(`Bangumi: ${res.status}`);
 		const html = await res.text();
 		const re = /<a href="\/subject\/\d+" class="l">([^<]+)<\/a>/g;
 		const seen = new Set<string>();
@@ -220,10 +223,7 @@ export async function crawlBangumiAiring(): Promise<void> {
 			if (!title || seen.has(title)) continue;
 			seen.add(title);
 			try {
-				const s = await tmdb.GET("/3/search/tv", {
-					params: { query: { query: title, language: "zh-CN", page: "1" } as never },
-				});
-				const hit = (s.data as { results?: TmdbSearchResult[] })?.results?.[0];
+				const hit = await searchBangumiAnimation(title);
 				if (hit) items.push(hit);
 			} catch {
 				/* ignore */
@@ -234,27 +234,5 @@ export async function crawlBangumiAiring(): Promise<void> {
 		console.error("  ❌ bangumi 抓取失败:", (e as Error).message);
 		return;
 	}
-	// 🎯 与 discover 类一致：旧文件里的条目也要强制刷新详情
-	//    （bangumi 排名会变，不刷新会留下 overview=null 的陈旧条目）
-	try {
-		const old = await loadRawFile("bangumi-airing.json");
-		const have = new Set(items.map((i) => Number((i as { id?: number }).id)));
-		for (const it of old) {
-			const id = Number(it.tmdbId || (it as { id?: number }).id);
-			if (!id || have.has(id)) continue;
-			const title = (it as { title?: string }).title || (it as { name?: string }).name || "";
-			if (!title) continue;
-			items.push({ id, name: title, title } as TmdbSearchResult);
-			have.add(id);
-			console.log(`  🔝 旧条目补抓: ${title}`);
-		}
-	} catch { /* 首次运行 */ }
-
-	// 只保留日本动画
-	const jp = items.filter((it) => {
-		const c = ((it as { origin_country?: string[] }).origin_country || []) as string[];
-		const g = ((it as { genre_ids?: number[] }).genre_ids || []) as number[];
-		return (c.includes("JP") || c.length === 0) && g.includes(16);
-	});
-	await buildAndSave("bangumi-airing.json", "今日热门番剧", jp, "tv", "animation");
+	await buildAndSave("bangumi-airing.json", "今日热门番剧", items, "tv", "animation");
 }

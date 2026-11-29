@@ -9,6 +9,7 @@
 
 import { tmdb } from "../tmdb/client.js";
 import { buildContentItem, deduplicateByTmdbId } from "./crawlers.js";
+import { fetchDailyTrendingPage } from "./freshness.js";
 import { loadRawFile, saveRawFile } from "./service.js";
 import type { TmdbSearchResult } from "./tmdb-enrich.js";
 
@@ -17,6 +18,7 @@ export interface DiscoverCategory {
 	fileName: string;
 	label: string;
 	mediaType: "movie" | "tv";
+	source?: "trending-day";
 	/** discover 查询参数 */
 	query: Record<string, string>;
 	/** 从哪一页开始（默认 1），用于错开 */
@@ -30,13 +32,15 @@ export const DISCOVER_CATEGORIES: DiscoverCategory[] = [
 		fileName: "tmdb-popular-tv.json",
 		label: "今日热门电视剧",
 		mediaType: "tv",
-		query: { without_genres: "16" },
+		source: "trending-day",
+		query: {},
 	},
 	{
 		id: "tmdb_popular_movies",
 		fileName: "tmdb-popular-movies.json",
 		label: "今日热门电影",
 		mediaType: "movie",
+		source: "trending-day",
 		query: {},
 	},
 	{
@@ -186,22 +190,26 @@ export async function crawlDiscoverCategory(cat: DiscoverCategory, limit = 100):
 	for (let page = 1; page <= pages; page++) {
 		let results: TmdbSearchResult[] = [];
 		try {
-			const res = await tmdb.GET(`/3/discover/${cat.mediaType}`, {
-				params: {
-					query: {
-						language: "zh-CN",
-						sort_by: "popularity.desc",
-						page: String(page),
-						...cat.query,
-					} as never,
-				},
-			});
-			results = (res.data as { results?: TmdbSearchResult[] })?.results ?? [];
+			if (cat.source === "trending-day") {
+				results = await fetchDailyTrendingPage(tmdb, cat.mediaType, page);
+			} else {
+				const res = await tmdb.GET(`/3/discover/${cat.mediaType}`, {
+					params: {
+						query: {
+							language: "zh-CN",
+							sort_by: "popularity.desc",
+							page: String(page),
+							...cat.query,
+						} as never,
+					},
+				});
+				results = (res.data as { results?: TmdbSearchResult[] })?.results ?? [];
+			}
 		} catch (e) {
 			console.error(`  ⚠️ 第 ${page} 页失败:`, (e as Error).message);
 			break;
 		}
-		if (!results.length) break;
+		if (!results.length && cat.source !== "trending-day") break;
 		for (const r of results) {
 			const id = Number((r as { id?: number }).id);
 			if (!id || seen.has(id)) continue;
@@ -221,7 +229,9 @@ export async function crawlDiscoverCategory(cat: DiscoverCategory, limit = 100):
 		if (!title) continue;
 		try {
 			const content = await buildContentItem(title, item, cat.mediaType);
-			if (content) results.push(content);
+			if (content && (cat.source !== "trending-day" || !("__detailMissing" in content))) {
+				results.push(content);
+			}
 		} catch (e) {
 			// 单条失败不中断
 		}

@@ -40,6 +40,7 @@ import {
 } from "./service.js";
 import {
 	fetchDetailsWithEnrichment,
+	searchBangumiAnimation,
 	searchTMDB,
 	TMDB_TV_GENRE_ANIMATION,
 	TMDB_TV_GENRE_REALITY,
@@ -55,7 +56,7 @@ interface CrawlTVSeriesOptions {
 	label: string;
 	fileName: string;
 	fetchItems: () => Promise<Array<{ title: string }>>;
-	saveItems: (items: ContentItem[]) => Promise<unknown>;
+	saveItems: (items: ContentItem[], current: ContentItem[]) => Promise<unknown>;
 }
 
 /** Align stored title + TMDB query when source uses alternate naming (e.g. 年番 suffix). */
@@ -306,7 +307,7 @@ async function crawlDoubanTVSeriesCollection(options: CrawlTVSeriesOptions) {
 		const have = new Set(results.map((r) => r.tmdbId));
 		const extra = await refreshHead(options.fileName, "tv", have);
 		const deduplicated = deduplicateByTmdbId([...results, ...extra]);
-		await options.saveItems(deduplicated);
+		await options.saveItems(deduplicated, results);
 		console.log(
 			`💾 Saved ${deduplicated.length} ${options.label} to JSON (${
 				results.length - deduplicated.length
@@ -369,7 +370,11 @@ export async function crawlDoubanTVSeries() {
 		label: "Douban domestic TV series",
 		fileName: "douban-tv.json",
 		fetchItems: fetchDoubanHotTVSeries,
-		saveItems: saveTVSeries,
+		saveItems: async (items, current) => {
+			await saveTVSeries(items);
+			const candidates = current.filter(item => item.tmdbId && !("__detailMissing" in item));
+			if (candidates.length) await saveRawFile("douban-tv-custom.json", candidates, "douban", "tv_series", true);
+		},
 	});
 }
 
@@ -507,10 +512,7 @@ export async function crawlBangumiAnimation() {
 		console.log(`🔍 Searching: ${title}`);
 
 		// 🎯 Bangumi 是日番榜：限日本，避免混入国产/欧美动画
-		const tmdbData = await searchTMDB(title, "tv", {
-			requireTvGenreIds: [TMDB_TV_GENRE_ANIMATION],
-			requireOriginCountries: ["JP"],
-		});
+		const tmdbData = await searchBangumiAnimation(title);
 
 		if (tmdbData) {
 			const content = await buildContentItem(title, tmdbData, "tv");

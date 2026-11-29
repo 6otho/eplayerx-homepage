@@ -414,6 +414,14 @@ export async function searchTMDB(
 	}
 }
 
+/** Bangumi's upstream animation matcher, with the local Japanese-origin restriction. */
+export function searchBangumiAnimation(title: string, client: TmdbClient = tmdb) {
+	return searchTMDB(title, "tv", {
+		requireTvGenreIds: [TMDB_TV_GENRE_ANIMATION],
+		requireOriginCountries: ["JP"],
+	}, client);
+}
+
 export async function fetchImageMeta(
 	tmdbId: number,
 	mediaType: "movie" | "tv",
