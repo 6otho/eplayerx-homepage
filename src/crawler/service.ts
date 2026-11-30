@@ -10,6 +10,7 @@ import {
 } from "@aws-sdk/client-s3";
 import type { ItemRatings } from "../ratings/types.js";
 import { retainFreshnessMetadata } from "./freshness.js";
+import { itemKey, orderPopularSnapshot, premiereDay, premiereField, type PopularMetadata } from "./popular-snapshot.js";
 
 const MOVIES_BLOB_KEY = "douban-movies.json";
 const TV_BLOB_KEY = "douban-tv.json";
@@ -106,7 +107,7 @@ export interface ContentItem {
   crawledAt: string;
 }
 
-interface BlobData {
+interface BlobData extends PopularMetadata {
   platform: string;
   type: string;
   count: number;
@@ -156,34 +157,56 @@ const FRESHNESS_FILES = new Set([
   "bangumi-airing.json",
 ]);
 
+// Only popular/airing snapshots, not the generic TMDB discovery categories.
+const POPULAR_FILES = new Set([
+  ...FRESHNESS_FILES,
+  MOVIES_BLOB_KEY, TV_BLOB_KEY, KOREAN_TV_BLOB_KEY, JAPANESE_TV_BLOB_KEY,
+  HAMI_TAIWANESE_TV_BLOB_KEY, DOUBAN_ANIMATION_BLOB_KEY,
+  HOT_VARIETY_SHOWS_BLOB_KEY, BANGUMI_ANIMATION_BLOB_KEY,
+  "douban-tv-custom.json", "variety-cn.json", "variety-kr.json",
+  "variety-global.json", "trakt-movies.json", "trakt-shows.json",
+]);
+
 /** Merge incremental results rather than replacing the published list. */
 async function mergeWithExisting(
   key: string,
   incoming: ContentItem[],
   keepAll = false,
   appendOnly = false,
-): Promise<ContentItem[]> {
+): Promise<Pick<BlobData, "data" | "count" | "lastUpdated"> & PopularMetadata> {
   const map = new Map<string, ContentItem>();
-  const keyOf = (x: ContentItem) => String(x.tmdbId || x.title || "");
+  const keyOf = itemKey;
+  const popular = POPULAR_FILES.has(key);
+  let previous: ContentItem[] = [];
+  let savedPins: PopularMetadata["premierePinOrder"];
 
   try {
     const existing = await r2Client.send(
       new GetObjectCommand({ Bucket: R2_BUCKET_NAME, Key: key })
     );
     const body = await existing.Body?.transformToString();
-    const requireValidExisting = appendOnly || FRESHNESS_FILES.has(key);
+    const requireValidExisting = appendOnly || popular;
     if (requireValidExisting && !body) throw new Error(`缺少旧榜单：${key}`);
     if (body) {
       const old = JSON.parse(body) as BlobData;
       if (requireValidExisting && !Array.isArray(old?.data)) throw new Error(`旧榜单格式无效：${key}`);
-      for (const item of Array.isArray(old.data) ? old.data : []) {
-        map.set(keyOf(item), item);
+      previous = Array.isArray(old.data) ? old.data : [];
+      if (popular) {
+        if (old.parkedUpcoming !== undefined && !Array.isArray(old.parkedUpcoming)) {
+          throw new Error(`旧榜单待上映数据格式无效：${key}`);
+        }
+        savedPins = old.premierePinOrder;
+      }
+      for (const item of previous) map.set(keyOf(item), item);
+      if (popular) for (const item of old.parkedUpcoming ?? []) {
+        // A manually restored/pinned visible entry takes precedence.
+        if (!map.has(keyOf(item))) map.set(keyOf(item), item);
       }
     }
   } catch (e: any) {
     if (appendOnly) throw e;
     if (e?.$metadata?.httpStatusCode !== 404 && e?.name !== "NoSuchKey") {
-      if (FRESHNESS_FILES.has(key)) throw e;
+      if (popular) throw e;
       console.warn(`读取旧数据失败(${key})，按新增处理:`, e?.message);
     }
   }
@@ -199,11 +222,24 @@ async function mergeWithExisting(
   const previousKeys = new Set(map.keys());
   for (const item of incoming) {
     const k = keyOf(item);
-    if (appendOnly && map.has(k)) continue;
+    const existing = map.get(k);
+    if (appendOnly && existing) {
+      // Keep append-only editorial fields; permit confirmed release-date corrections.
+      if (popular && existing.media_type === item.media_type && premiereDay(item) !== undefined) {
+        const field = premiereField(item);
+        map.set(k, { ...existing, [field]: item[field] });
+      }
+      continue;
+    }
     const old = map.get(k) as Record<string, unknown> | undefined;
     const cur = item as Record<string, unknown>;
     if (old) {
       if (FRESHNESS_FILES.has(key)) retainFreshnessMetadata(map.get(k)!, item);
+      if (popular && existing?.media_type === item.media_type &&
+        premiereDay(item) === undefined && premiereDay(existing) !== undefined) {
+        const field = premiereField(item);
+        item[field] = existing[field];
+      }
       if (old.pinned !== undefined) cur.pinned = old.pinned;
       for (const [imgKey, srcKey] of Object.entries(IMG_SRC)) {
         if (old[srcKey] === "manual" && old[imgKey] !== undefined) {
@@ -216,7 +252,8 @@ async function mergeWithExisting(
   }
 
   // 默认去掉过老的（保留近 3 年首播）；keepAll=true 时不过滤（tmdb discover 类用）
-  const minYear = new Date().getFullYear() - 3;
+  const now = new Date();
+  const minYear = now.getFullYear() - 3;
   const merged = Array.from(map.values()).filter((x) => {
     if (keepAll || x.pinned) return true;
     const y = Number.parseInt(
@@ -226,11 +263,17 @@ async function mergeWithExisting(
     return !Number.isFinite(y) || y >= minYear;
   });
 
+  const lastUpdated = now.toISOString();
+  if (popular) {
+    const ranked = orderPopularSnapshot(merged, previous, savedPins, now);
+    return { ...ranked, count: ranked.data.length, lastUpdated };
+  }
+
   // 稳定排序：置顶沿用手排，只让首次入库的条目领先普通历史条目。
   merged.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) ||
     (!a.pinned && !b.pinned ? Number(previousKeys.has(keyOf(a))) - Number(previousKeys.has(keyOf(b))) : 0));
 
-  return merged;
+  return { data: merged, count: merged.length, lastUpdated };
 }
 
 export async function saveMovies(movies: ContentItem[]) {
@@ -239,14 +282,12 @@ export async function saveMovies(movies: ContentItem[]) {
   }
 
   // 🔑 增量合并，避免只抓到 20 条就覆盖历史数据
-  movies = await mergeWithExisting(MOVIES_BLOB_KEY, movies);
+  const merged = await mergeWithExisting(MOVIES_BLOB_KEY, movies);
 
   const data: BlobData = {
     platform: "douban",
     type: "movie",
-    count: movies.length,
-    lastUpdated: new Date().toISOString(),
-    data: movies,
+    ...merged,
   };
   const command = new PutObjectCommand({
     Bucket: R2_BUCKET_NAME,
@@ -276,14 +317,12 @@ export async function saveTVSeries(tvSeries: ContentItem[]) {
   }
 
   // 🔑 增量合并，避免只抓到 20 条就覆盖历史数据
-  tvSeries = await mergeWithExisting(TV_BLOB_KEY, tvSeries);
+  const merged = await mergeWithExisting(TV_BLOB_KEY, tvSeries);
 
   const data: BlobData = {
     platform: "douban",
     type: "tv_series",
-    count: tvSeries.length,
-    lastUpdated: new Date().toISOString(),
-    data: tvSeries,
+    ...merged,
   };
   const command = new PutObjectCommand({
     Bucket: R2_BUCKET_NAME,
@@ -315,14 +354,12 @@ async function saveTVSeriesCollection(
   }
 
   // 🔑 增量合并，避免只抓到 20 条就覆盖历史数据
-  tvSeries = await mergeWithExisting(key, tvSeries);
+  const merged = await mergeWithExisting(key, tvSeries);
 
   const data: BlobData = {
     platform,
     type,
-    count: tvSeries.length,
-    lastUpdated: new Date().toISOString(),
-    data: tvSeries,
+    ...merged,
   };
   const command = new PutObjectCommand({
     Bucket: R2_BUCKET_NAME,
@@ -427,14 +464,12 @@ export async function saveDoubanAnimation(animation: ContentItem[]) {
   }
 
   // 🔑 增量合并，避免只抓到 20 条就覆盖历史数据
-  animation = await mergeWithExisting(DOUBAN_ANIMATION_BLOB_KEY, animation);
+  const merged = await mergeWithExisting(DOUBAN_ANIMATION_BLOB_KEY, animation);
 
   const data: BlobData = {
     platform: "douban",
     type: "animation",
-    count: animation.length,
-    lastUpdated: new Date().toISOString(),
-    data: animation,
+    ...merged,
   };
   const command = new PutObjectCommand({
     Bucket: R2_BUCKET_NAME,
@@ -493,9 +528,7 @@ export async function saveHotVarietyShows(varietyShows: ContentItem[]) {
   const data: BlobData = {
     platform: "douban",
     type: "hot_variety_show",
-    count: merged.length,
-    lastUpdated: new Date().toISOString(),
-    data: merged,
+    ...merged,
   };
   const command = new PutObjectCommand({
     Bucket: R2_BUCKET_NAME,
@@ -550,14 +583,12 @@ export async function saveBangumiAnimation(animation: ContentItem[]) {
   }
 
   // 🔑 增量合并，避免只抓到 20 条就覆盖历史数据
-  animation = await mergeWithExisting(BANGUMI_ANIMATION_BLOB_KEY, animation);
+  const merged = await mergeWithExisting(BANGUMI_ANIMATION_BLOB_KEY, animation);
 
   const data: BlobData = {
     platform: "bangumi",
     type: "animation",
-    count: animation.length,
-    lastUpdated: new Date().toISOString(),
-    data: animation,
+    ...merged,
   };
   const command = new PutObjectCommand({
     Bucket: R2_BUCKET_NAME,
@@ -823,9 +854,7 @@ export async function saveRawFile(
   const data: BlobData = {
     platform,
     type,
-    count: merged.length,
-    lastUpdated: new Date().toISOString(),
-    data: merged,
+    ...merged,
   };
   await r2Client.send(new PutObjectCommand({
     Bucket: R2_BUCKET_NAME,
