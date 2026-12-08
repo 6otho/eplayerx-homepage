@@ -9,6 +9,7 @@ import {
   S3Client,
 } from "@aws-sdk/client-s3";
 import type { ItemRatings } from "../ratings/types.js";
+import { DISCOVER_CATEGORIES } from "./discover-catalog.js";
 import { retainFreshnessMetadata } from "./freshness.js";
 import { itemKey, orderPopularSnapshot, premiereDay, premiereField, type PopularMetadata } from "./popular-snapshot.js";
 
@@ -157,9 +158,10 @@ const FRESHNESS_FILES = new Set([
   "bangumi-airing.json",
 ]);
 
-// Only popular/airing snapshots, not the generic TMDB discovery categories.
-const POPULAR_FILES = new Set([
-  ...FRESHNESS_FILES,
+// Only flat category snapshots published by crawler:run. Never infer ownership from a prefix.
+const CRAWLER_CATEGORY_FILES = new Set([
+  ...DISCOVER_CATEGORIES.map(category => category.fileName),
+  "bangumi-airing.json", "tmdb-movie-hk-erotic-comedy.json",
   MOVIES_BLOB_KEY, TV_BLOB_KEY, KOREAN_TV_BLOB_KEY, JAPANESE_TV_BLOB_KEY,
   HAMI_TAIWANESE_TV_BLOB_KEY, DOUBAN_ANIMATION_BLOB_KEY,
   HOT_VARIETY_SHOWS_BLOB_KEY, BANGUMI_ANIMATION_BLOB_KEY,
@@ -176,7 +178,7 @@ async function mergeWithExisting(
 ): Promise<Pick<BlobData, "data" | "count" | "lastUpdated"> & PopularMetadata> {
   const map = new Map<string, ContentItem>();
   const keyOf = itemKey;
-  const popular = POPULAR_FILES.has(key);
+  const managed = CRAWLER_CATEGORY_FILES.has(key);
   let previous: ContentItem[] = [];
   let savedPins: PopularMetadata["premierePinOrder"];
 
@@ -185,20 +187,20 @@ async function mergeWithExisting(
       new GetObjectCommand({ Bucket: R2_BUCKET_NAME, Key: key })
     );
     const body = await existing.Body?.transformToString();
-    const requireValidExisting = appendOnly || popular;
+    const requireValidExisting = appendOnly || managed;
     if (requireValidExisting && !body) throw new Error(`缺少旧榜单：${key}`);
     if (body) {
       const old = JSON.parse(body) as BlobData;
       if (requireValidExisting && !Array.isArray(old?.data)) throw new Error(`旧榜单格式无效：${key}`);
       previous = Array.isArray(old.data) ? old.data : [];
-      if (popular) {
+      if (managed) {
         if (old.parkedUpcoming !== undefined && !Array.isArray(old.parkedUpcoming)) {
           throw new Error(`旧榜单待上映数据格式无效：${key}`);
         }
         savedPins = old.premierePinOrder;
       }
       for (const item of previous) map.set(keyOf(item), item);
-      if (popular) for (const item of old.parkedUpcoming ?? []) {
+      if (managed) for (const item of old.parkedUpcoming ?? []) {
         // A manually restored/pinned visible entry takes precedence.
         if (!map.has(keyOf(item))) map.set(keyOf(item), item);
       }
@@ -206,7 +208,7 @@ async function mergeWithExisting(
   } catch (e: any) {
     if (appendOnly) throw e;
     if (e?.$metadata?.httpStatusCode !== 404 && e?.name !== "NoSuchKey") {
-      if (popular) throw e;
+      if (managed) throw e;
       console.warn(`读取旧数据失败(${key})，按新增处理:`, e?.message);
     }
   }
@@ -225,7 +227,7 @@ async function mergeWithExisting(
     const existing = map.get(k);
     if (appendOnly && existing) {
       // Keep append-only editorial fields; permit confirmed release-date corrections.
-      if (popular && existing.media_type === item.media_type && premiereDay(item) !== undefined) {
+      if (managed && existing.media_type === item.media_type && premiereDay(item) !== undefined) {
         const field = premiereField(item);
         map.set(k, { ...existing, [field]: item[field] });
       }
@@ -235,7 +237,7 @@ async function mergeWithExisting(
     const cur = item as Record<string, unknown>;
     if (old) {
       if (FRESHNESS_FILES.has(key)) retainFreshnessMetadata(map.get(k)!, item);
-      if (popular && existing?.media_type === item.media_type &&
+      if (managed && existing?.media_type === item.media_type &&
         premiereDay(item) === undefined && premiereDay(existing) !== undefined) {
         const field = premiereField(item);
         item[field] = existing[field];
@@ -264,7 +266,7 @@ async function mergeWithExisting(
   });
 
   const lastUpdated = now.toISOString();
-  if (popular) {
+  if (managed) {
     const ranked = orderPopularSnapshot(merged, previous, savedPins, now);
     return { ...ranked, count: ranked.data.length, lastUpdated };
   }

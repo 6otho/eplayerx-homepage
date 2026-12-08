@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { orderPopularSnapshot, type PopularMetadata } from "./popular-snapshot.js";
+import { DISCOVER_CATEGORIES } from "./discover-catalog.js";
 import type { ContentItem } from "./service.js";
 
 const tv = (tmdbId: number, extra: Partial<ContentItem> = {}): ContentItem => ({
@@ -46,7 +47,7 @@ test("save paths atomically carry parked films and re-admit without another sour
   }
   t.mock.timers.enable({ apis: ["Date"], now: beijingNov30 });
   const upcoming = tv(5, { first_air_date: "2026-12-01", overview: "editorial" });
-  const pin = tv(1, { pinned: true });
+  const pin = tv(1, { pinned: true, first_air_date: "2027-01-01" });
   type Snapshot = PopularMetadata & { data: ContentItem[]; count?: number };
   const blobs = new Map<string, Snapshot>();
   let failGet = false;
@@ -68,7 +69,7 @@ test("save paths atomically carry parked films and re-admit without another sour
     ["douban-japanese-tv.json", service.saveJapaneseTVSeries], ["hami-taiwanese-tv.json", service.saveHamiTaiwaneseTVSeries],
     ["douban-animation.json", service.saveDoubanAnimation], ["bangumi-animation.json", service.saveBangumiAnimation],
     ["douban-hot-variety-shows.json", service.saveHotVarietyShows],
-    ...["tmdb-popular-tv.json", "tmdb-popular-movies.json", "bangumi-airing.json", "variety-cn.json", "variety-kr.json",
+    ...[...DISCOVER_CATEGORIES.map(cat => cat.fileName), "tmdb-movie-hk-erotic-comedy.json", "bangumi-airing.json", "variety-cn.json", "variety-kr.json",
       "variety-global.json", "trakt-movies.json", "trakt-shows.json", "douban-tv-custom.json"].map(
       (key): [string, (items: ContentItem[]) => Promise<unknown>] => [key, items => service.saveRawFile(key, items, "tmdb", "tv_series", key === "douban-tv-custom.json")]),
   ];
@@ -80,8 +81,11 @@ test("save paths atomically carry parked films and re-admit without another sour
   }
   await service.saveMovies([tv(6, { media_type: "movie", release_date: "2026-11-29" })]);
   assert.deepEqual(ids(blobs.get("douban-movies.json")?.data), [6, 1]);
-  await service.saveRawFile("tmdb-tv-netflix.json", tvInput);
-  assert.deepEqual(ids(blobs.get("tmdb-tv-netflix.json")?.data), [1, 6, 5]);
+  for (const key of ["tmdb-tv-netflix-2.json", "tmdb-movie-sea.json", "layout-config.json"]) {
+    await service.saveRawFile(key, tvInput);
+    assert.deepEqual(ids(blobs.get(key)?.data), [1, 6, 5], key);
+    assert.equal(blobs.get(key)?.parkedUpcoming, undefined, key);
+  }
   await service.saveRawFile("douban-tv-custom.json", [tv(5, { first_air_date: "2026-12-02", overview: "replaced?" })], "douban", "tv_series", true);
   assert.equal(blobs.get("douban-tv-custom.json")?.parkedUpcoming?.[0].overview, "editorial");
   assert.equal(blobs.get("douban-tv-custom.json")?.parkedUpcoming?.[0].first_air_date, "2026-12-02");
