@@ -33,20 +33,17 @@ export function orderPopularSnapshot(
   now: Date,
 ): PopularMetadata & { data: ContentItem[] } {
   const today = Math.floor((now.getTime() + BEIJING_OFFSET_MS) / DAY_MS);
-  const previousKeys = new Set(previous.map(itemKey));
   const oldPins = previous.filter(x => x.pinned).map(itemKey);
-  // Honor manual edits to the visible order. Otherwise undo a previous temporary
-  // promotion before ranking, so an expiring premiere doesn't reorder the pins.
+  // Recover editorial order unless an editor changed the published pin sequence.
   const unchangedPins = savedPins && oldPins.length === savedPins.published.length &&
     oldPins.every((id, i) => id === savedPins.published[i]);
   const pinIds = new Set(items.filter(x => x.pinned).map(itemKey));
   const manual = [...new Set([
     ...(unchangedPins ? savedPins.manual : oldPins), ...pinIds,
   ])].filter(id => pinIds.has(id));
-  const pinIndex = new Map(manual.map((id, i) => [id, i]));
   const data: ContentItem[] = [];
   const parkedUpcoming: ContentItem[] = [];
-  const rank = new Map<ContentItem, number>();
+  const days = new Map<ContentItem, number>();
   for (const item of items) {
     const day = premiereDay(item);
     if (!item.pinned && day !== undefined && day > today) {
@@ -54,18 +51,18 @@ export function orderPopularSnapshot(
       continue;
     }
     data.push(item);
-    rank.set(item, day === today || day === today - 1 ? 0 : item.pinned ? 1 :
-      previousKeys.has(itemKey(item)) ? 3 : 2);
+    days.set(item, day ?? Number.NEGATIVE_INFINITY);
   }
-  // In the premiere tier, keep the same pin/new/history tie-breaks; within the
-  // manual tier, compare the saved editorial order rather than crawler order.
-  const fallbackRank = (x: ContentItem) => x.pinned ? 0 : previousKeys.has(itemKey(x)) ? 2 : 1;
-  data.sort((a, b) => rank.get(a)! - rank.get(b)! || fallbackRank(a) - fallbackRank(b) ||
-    (a.pinned && b.pinned ? pinIndex.get(itemKey(a))! - pinIndex.get(itemKey(b))! : 0));
+  // Stable ties retain merge order; unknown or partial dates follow all full dates.
+  data.sort((a, b) => {
+    const left = days.get(a)!;
+    const right = days.get(b)!;
+    return left === right ? 0 : left > right ? -1 : 1;
+  });
   const published = data.filter(x => x.pinned).map(itemKey);
   return {
     data,
     ...(parkedUpcoming.length ? { parkedUpcoming } : {}),
-    ...(published.some((id, i) => id !== manual[i]) ? { premierePinOrder: { manual, published } } : {}),
+    ...(published.length ? { premierePinOrder: { manual, published } } : {}),
   };
 }

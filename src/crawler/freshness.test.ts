@@ -71,7 +71,7 @@ test("freshness merge preserves missing intros, logos and provider scores withou
 });
 
 
-test("raw freshness saves retain the pin/manual order and fail closed if old data cannot be read", async (t) => {
+test("raw freshness saves retain merge order for undated items and fail closed if old data cannot be read", async (t) => {
 	const { S3Client, GetObjectCommand, PutObjectCommand } = await import("@aws-sdk/client-s3");
 	const env = ["R2_BUCKET_NAME", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"] as const;
 	for (const name of env) {
@@ -98,7 +98,7 @@ test("raw freshness saves retain the pin/manual order and fail closed if old dat
 	await saveRawFile("tmdb-popular-tv.json", [item(5, { logo: "/automatic.png" }), item(2), item(10), item(11)]);
 	assert.equal(written.length, 1);
 	assert.equal(written[0].type, "tv_series");
-	assert.deepEqual(written[0].data.map(x => x.tmdbId), [9, 5, 10, 11, 7, 2]);
+	assert.deepEqual(written[0].data.map(x => x.tmdbId), [9, 5, 7, 2, 10, 11]);
 	assert.equal(written[0].data[1].logo, "/manual.svg");
 	assert.equal(written[0].data[1].overview, "旧简介");
 	readError = true;
