@@ -63,13 +63,34 @@ function isPlayerClient(c: Context): boolean {
 /**
  * 🌟 1. /config 接口：始终输出你的自定义数据！
  */
+const dateKeys = new Set(["bangumi-airing.json", "douban-korean-tv.json", "douban-movies.json", "douban-tv-custom.json", "filmarks-anime-movie.json", "imdb-top-anime.json", "netflix-hot-anime.json", "netflix-movie-minor.json", "netflix-tv-minor.json", "prime-hot-anime.json", "tmdb-anime-cn.json", "tmdb-anime-jp.json", "tmdb-anime-movie-ja.json", "tmdb-anime-top-ja.json", "tmdb-movie-hk-erotic-comedy.json", "tmdb-movie-sea.json", "tmdb-movie-th.json", "tmdb-movie-tw.json", "tmdb-popular-movies.json", "tmdb-popular-tv.json", "tmdb-tv-apple.json", "tmdb-tv-bl.json", "tmdb-tv-es.json", "tmdb-tv-hbo.json", "tmdb-tv-ja.json", "tmdb-tv-netflix.json", "tmdb-tv-th.json", "tmdb-tv-tw.json", "trakt-movies.json", "trakt-shows.json", "variety-cn.json", "variety-global.json", "variety-kr.json"]);
+app.get('/latest/:key', async c => {
+ const key=c.req.param('key'); if (!dateKeys.has(key)) return c.notFound();
+ const obj=await c.env.ASSETS?.get(key); if(!obj) return c.notFound();
+ const blob=await obj.json<{data: Record<string,unknown>[]}>();
+ if(!Array.isArray(blob.data)) return c.notFound();
+ const date=(x: Record<string,unknown>) => {
+   const fields=x.media_type==='movie'?['release_date','pubdate']:['first_air_date','air_date','release_date','pubdate'];
+   for(const field of fields){const v=x[field];if(typeof v!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(v))continue;const t=Date.parse(v+'T00:00:00Z');if(Number.isFinite(t)&&new Date(t).toISOString().slice(0,10)===v)return t;}
+   return -Infinity;
+ };
+ blob.data=blob.data.map((x,i)=>({x,i,t:date(x)})).sort((a,b)=>b.t-a.t||a.i-b.i).map(({x})=>x);
+ return c.json(blob,200,{'Cache-Control':'no-store'});
+});
+
 app.get("/config", async (c) => {
 	c.header("Cache-Control", "no-store");
 	const data = await createDefaultHomeConfig({
 		...resolveConfigRequest(c),
 		db: c.env?.DB,
 	});
-	return c.json({ ...data, blocks: await orderCustomHome(data.blocks, c.env?.DB) });
+	const blocks = await orderCustomHome(data.blocks, c.env?.DB);
+	for (const b of blocks) {
+		if (!("source" in b) || !b.source?.path) continue;
+		const m = /^https:\/\/r2\.eplayerx\.cc\.cd\/([\w-]+\.json)\?sort=year$/.exec(b.source.path);
+		if (m && dateKeys.has(m[1])) b.source = { ...b.source, path: new URL('/home/latest/' + m[1],c.req.url).href };
+	}
+	return c.json({ ...data, blocks });
 });
 
 /**
